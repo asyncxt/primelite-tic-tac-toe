@@ -14,9 +14,14 @@ from __future__ import annotations
 import logging
 import queue
 import sys
-import tkinter as tk
-from tkinter import font as tkfont
 from typing import List, Optional, Sequence, Tuple
+
+try:                                    # headless 环境（CI、无图形库的服务器）里 import 不该炸
+    import tkinter as tk
+    from tkinter import font as tkfont
+except Exception:                       # noqa: BLE001
+    tk = None                           # type: ignore[assignment]
+    tkfont = None                       # type: ignore[assignment]
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +39,9 @@ class HeadDisplay:
     """跨线程安全的状态屏：外部只调 post_*，不直接碰控件。"""
 
     def __init__(self, screen: int = 2, fullscreen: bool = True) -> None:
+        if tk is None or tkfont is None:
+            raise RuntimeError(
+                "没有 tkinter，开不了头部屏幕。装 python3-tk，或者用 --no-display 跑。")
         self._queue: "queue.Queue[Tuple[str, object]]" = queue.Queue()
         self.root = tk.Tk()
         self.root.title("井字棋")

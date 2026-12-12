@@ -1,0 +1,50 @@
+name: checks
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    defaults:
+      run:
+        working-directory: code/v3-sim
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: 语法检查（三个版本都要能编译）
+        working-directory: .
+        run: python -m compileall -q code
+
+      - name: 虚拟硬件自检（10 条）
+        run: python selftest.py
+
+      - name: 虚拟硬件跑一整局（中止会返回非零）
+        run: python main.py --sim --no-display --log sim.log
+
+      - name: 干跑：对最优对手必须平局
+        run: |
+          python main.py --dry-run --no-display --opponent optimal --log dry.log
+          grep -q "结果 -1" dry.log
+
+      - name: 标定自检（有 FAIL 就红）
+        run: python calib_check.py
+
+      - name: 离线回放（样本帧必须全部合法）
+        run: python tools/replay_frames.py ../../assets/replay_samples
+
+      - name: 失败时把日志打出来
+        if: failure()
+        run: |
+          echo "----- sim.log -----"; cat sim.log || true
+          echo "----- dry.log -----"; cat dry.log || true

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """井字棋主循环：视觉 → 决策 → 动作 → 复核。
 
 相对第一版：
@@ -337,7 +337,7 @@ async def play(hw, vis, ui, me: int = game_logic.RED) -> int:
 # 线程编排
 # ---------------------------------------------------------------------------
 
-def _worker(hw, vis, ui) -> None:
+def _worker(hw, vis, ui, status: dict) -> None:
     async def runner() -> None:
         stopped_ok = True
         try:
@@ -345,10 +345,12 @@ def _worker(hw, vis, ui) -> None:
             log.info("对局结束，结果 %s", result)
         except Abort as exc:
             stopped_ok = False
+            status["aborted"] = True
             log.error("中止：%s", exc)
             ui.post_message(f"中止：{exc}")
         except Exception as exc:                     # noqa: BLE001
             stopped_ok = False
+            status["aborted"] = True
             log.exception("未预期异常")
             ui.post_message(f"出错：{exc}")
         finally:
@@ -440,14 +442,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         vis = RealVision()
         log.info("真机模式")
 
-    worker = threading.Thread(target=_worker, args=(hw, vis, ui), daemon=False)
+    status: dict = {}
+    worker = threading.Thread(target=_worker, args=(hw, vis, ui, status), daemon=False)
     worker.start()
     try:
         ui.mainloop()
     except KeyboardInterrupt:
         log.warning("手动中断")
     worker.join(timeout=60)
-    return 0
+    return 1 if status.get("aborted") else 0
 
 
 if __name__ == "__main__":
