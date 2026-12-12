@@ -1,4 +1,4 @@
-name: checks
+﻿name: checks
 
 on:
   push:
@@ -22,11 +22,14 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: 装依赖（虚拟相机要 Pillow）
+        run: python -m pip install --quiet Pillow
+
       - name: 语法检查（三个版本都要能编译）
         working-directory: .
         run: python -m compileall -q code
 
-      - name: 虚拟硬件自检（10 条）
+      - name: 虚拟硬件自检（15 条）
         run: python selftest.py
 
       - name: 虚拟硬件跑一整局（中止会返回非零）

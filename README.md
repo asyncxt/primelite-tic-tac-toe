@@ -1,4 +1,4 @@
-# PrimeLite 井字棋 · 部署与检查手册
+﻿# PrimeLite 井字棋 · 部署与检查手册
 
 > 这份文档写给「接手的人或 AI」看的：按顺序照做就能跑起来，跑不起来时知道该看哪一行日志。
 > 如果你只读一段，读 **第 6 节 检查程序** —— 这个项目的核心不是下棋，是**在真机出问题之前把问题抓出来**。
@@ -9,7 +9,7 @@
 
 ```bash
 cd code/v3-sim
-python selftest.py                  # → 末尾必须是 10/10 通过
+python selftest.py                  # → 末尾必须是 15/15 通过
 python main.py --sim --no-display   # → 末尾 "对局结束，结果 ..."，日志里无 ERROR
 python main.py --dry-run --no-display --opponent optimal   # → 结果必须是 -1（平局）
 ```
@@ -100,10 +100,10 @@ cd code/v3-sim
 python selftest.py
 ```
 
-**仿真不需要装任何第三方包**（只用标准库；`mcp` / `httpx` / `Pillow` 都是真机那条链才要）。
+仿真只需要 **Pillow**（虚拟相机要画图、裁格要读图）。`mcp` / `httpx` 只有真机那条链才要：
 如果你的环境连 `python` 都没有图形库，加 `--no-display` 就行，别去装 tkinter。
 
-期望输出末尾：`10/10 通过`。
+期望输出末尾：`15/15 通过`。
 
 再跑一整局：
 
