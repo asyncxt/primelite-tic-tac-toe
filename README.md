@@ -1,0 +1,275 @@
+# PrimeLite 井字棋 · 部署与检查手册
+
+> 这份文档写给「接手的人或 AI」看的：按顺序照做就能跑起来，跑不起来时知道该看哪一行日志。
+> 如果你只读一段，读 **第 6 节 检查程序** —— 这个项目的核心不是下棋，是**在真机出问题之前把问题抓出来**。
+
+## 0. 接手 AI 的三条命令
+
+不要先读代码。按顺序跑这三条，全绿再看别的：
+
+```bash
+cd code/v3-sim
+python selftest.py                  # → 末尾必须是 10/10 通过
+python main.py --sim --no-display   # → 末尾 "对局结束，结果 ..."，日志里无 ERROR
+python main.py --dry-run --no-display --opponent optimal   # → 结果必须是 -1（平局）
+```
+
+任何一条不绿，直接跳到 **6.4 出事时看哪几个词** 对照日志关键字定位，不要靠猜。
+
+---
+
+## 1. 它是什么
+
+Lite 双臂机器人（左右各一条臂 + 头部屏幕 + 头部相机）在真实棋盘上下井字棋：
+
+```
+相机拍图 → 视觉读出棋盘 → Minimax 决策 → 双臂取子/落子 → 再拍图自检 → 等对手 → 循环
+```
+
+代码只依赖一个「后端」接口：`call(tool, args, timeout) -> (dict, raw)`。
+同一个业务代码，后端可以是：
+
+| 后端 | `config.BACKEND` | 用途 |
+|---|---|---|
+| 真机 MCP server | `"mcp"` | 实际跑机器人 |
+| 虚拟硬件（几何仿真） | `"sim"` | 没真机时验收程序，不出图，只算几何 |
+| 纯内存棋盘 | `--dry-run` | 连仿真都不跑，只验棋力与流程 |
+
+**这台机器的电机坏了，所以默认的验收路径是第 3 节（仿真）+ 第 6 节（检查程序）。**
+
+---
+
+## 2. 目录
+
+```
+README.md                 ← 你正在读的
+code/
+  v1-original/            第一版参考实现（有致命 bug，仅归档，别拿去跑）
+  v2-fixed/               修好 bug 的版本（无仿真）
+  v3-sim/                 ★ 当前主线：v2 + 虚拟硬件
+    main.py               入口：主循环、线程编排、参数解析
+    selftest.py           ★ 虚拟硬件自检：10 条 PASS/FAIL
+    motion.py             双臂动作（取子/放子/回安全位）
+    vision.py             视觉读数（真机走相机+PhysBrain，仿真走几何）
+    game_logic.py         棋盘、胜负、合法性校验、Minimax
+    display.py            头部屏幕（tkinter，主线程）
+    backend.py            后端选择（mcp / sim）
+    mcpclient.py          MCP 会话复用与错误分类
+    errors.py             错误类型（不依赖 mcp 包）
+    config.py             ★ 所有可调数值都在这
+    sim/world.py          几何：向量、距离、两连杆 IK、相机投影
+    sim/robot.py          虚拟机器人：工具集 + 物理检查
+logs/                     开发日志，一天一篇
+reports/                  报告（含 改动说明.md：v1→v2 的逐条改动）
+assets/                   图片、手册等素材
+```
+
+---
+
+## 3. 干净机器上跑通仿真（5 分钟）
+
+```bash
+cd code/v3-sim
+python selftest.py
+```
+
+**仿真不需要装任何第三方包**（只用标准库；`mcp` / `httpx` / `Pillow` 都是真机那条链才要）。
+如果你的环境连 `python` 都没有图形库，加 `--no-display` 就行，别去装 tkinter。
+
+期望输出末尾：`10/10 通过`。
+
+再跑一整局：
+
+```bash
+python main.py --sim --no-display
+```
+
+期望日志末尾：`对局结束，结果 ...` 且没有 `ERROR`。
+
+> 注意：`--sim` 和 `--dry-run` 都不需要 `mcp` 包。如果 `import mcp` 失败而你在跑这两个模式，
+> 说明有人把 `import mcpclient` 放回了模块顶层 —— 它必须是延迟导入（见 `backend.py`、`vision.py`）。
+
+---
+
+## 4. 上真机
+
+```bash
+cd code/v3-sim
+python -m pip install "mcp>=1.8" httpx Pillow
+# Linux 还要：sudo apt install python3-tk
+```
+
+1. **配端点与令牌**（仓库里没有真值，必须自己给）：
+
+   ```bash
+   export ROBOT_MCP_URL=http://127.0.0.1:8765/mcp
+   export ROBOT_MCP_TOKEN=<机器人本体的令牌>
+   export PHYSBRAIN_MCP_URL=<视觉定位服务地址>
+   export PHYSBRAIN_MCP_TOKEN=<视觉定位服务令牌>
+   ```
+
+   Windows 用 `set`，或者把 `.env.example` 抄成 `.env` 自己 source。仿真模式一个都不用设。
+   然后改 `config.py` 的标定值（第 5 节），`BACKEND` 保持 `"mcp"`。
+2. 确认能连上：
+   ```bash
+   python -c "import asyncio,backend; print(asyncio.run(backend.get_backend().call('arm',{'confirm':False})))"
+   ```
+   这条只验证「连得上、工具在」，不动机器人。
+3. 先无界面跑一局做冒烟测试：
+   ```bash
+   python main.py --no-display
+   ```
+4. 正常跑（第二块屏当头部屏）：
+   ```bash
+   python main.py
+   ```
+   没有第二块屏：`python main.py --windowed`；屏序不对：`--screen 1`。
+
+**上电前必看**：`config.HOME_LEFT / HOME_RIGHT` 是安全位，`ABOVE_BOARD_Z` 是平移高度。
+这两个值错了，手臂第一次「回家」就会扫到棋盘。
+
+---
+
+## 5. 必须改的配置（`config.py`）
+
+标定只需要动这几处，其余保持默认就能跑：
+
+| 键 | 含义 | 默认 | 谁定 |
+|---|---|---|---|
+| `BOARD_ORIGIN` | (row0,col0) 格心的世界坐标 | (0.40,-0.10,0.05) | 现场标定 |
+| `BOARD_DX` / `BOARD_DY` | 行距（x）/ 列距（y） | 0.05 / 0.10 | 现场标定 |
+| `PIECE_PICKUP` | 取子区接近点 | (0.30,0,0.08) | 现场标定 |
+| `CELL_PIXEL_ROIS` | 9 格在画面里的像素矩形 | 空（按九等分） | 填了就不用猜 |
+| `PIXEL_ROW0_AT_BOTTOM` | row=0 在画面下半还是上半 | True | 现场确认，反了整盘颠倒 |
+| `PLACE_Z_OFFSET` | 松爪点比格心高多少 | 0.022 | 现场确认 |
+| `ARM_FOR_COL` | 哪一列用哪只手 | 0→left, 1/2→right | 现场确认 |
+| `GRIPPER_SEND_WIDTH` | 夹爪工具是否吃 width 参数 | False | 查真机接口 |
+| `SIM_LINK1/2`、`SIM_SHOULDER_*` | 仿真用的臂长与肩点 | 0.34/0.32 | 按真机倒推，改准了「够不着」才准 |
+
+方向约定（**搞反了整局会「看着能跑、其实全错」**）：
+
+```
+row = 0 最靠近机器人，row 越大越远
+col = 0 机器人视角最左，col 越大越往右
+```
+
+---
+
+## 6. 检查程序（重点）
+
+这个项目按「没有调试机会」设计：**每一处可能错的地方，都要有一句能自证的话，而不是靠人盯屏幕。**
+
+分三层：① 静态自检（`selftest.py`）② 运行时自检（主循环里）③ 物理约束（仿真里）。
+
+### 6.1 第一层：`python selftest.py`（10 条，离线可跑）
+
+| # | 检查 | 抓的是什么错 | 判定方式 |
+|---|---|---|---|
+| 1 | 九格逐个放子 | 左右臂是否能真的把子放到每一格（几何上） | 9 次 `play_turn` 全成功 |
+| 2 | 夹爪压进棋盘 | 末端高度算错（v1 就是这里扎进棋盘 4cm） | 期望抛「压进棋盘」 |
+| 3 | 手臂降到桌面 | z 太小，会撞台面 | 期望抛「撞到桌面」 |
+| 4 | 伸到够不着的地方 | 目标超出臂展 | 期望抛「够不着」 |
+| 5 | 往已有棋子的格子放 | 叠子 / 空爪 | `play_turn` 必须返回 False |
+| 6 | 在很高的地方松爪 | 棋子会弹走 | 期望抛「弹走」 |
+| 7 | 手臂挡住相机 | 视觉被自身遮挡时不能硬着头皮下 | 读数必须 `ok=False` 且原因含「挡住」 |
+| 8 | 手臂回安全位 | 回位后读数恢复正常 | 读数 `ok=True` |
+| 9 | 像素映射上下颠倒 | 棋盘行号反转（最阴的一类错） | 翻转后读数必须对不上 |
+| 10 | 一整局走完 | 全链路：取子→落子→换手→判定 | 红 vs 最优蓝 = 平局（-1） |
+
+**加一条检查的方法**（照葫芦画瓢）：
+
+```python
+# 想验「手臂抬得太低会撞桌面」：
+ok, msg = await expect_error(
+    sim().call("move_pose_linear",
+               {"arm": "right", "pose": {"x": 0.30, "y": 0.02, "z": 0.002}}),
+    "撞到桌面")
+mark("手臂降到桌面 → 报错", ok, msg)
+```
+
+`expect_error(coro, 关键字)` 只在抛出 `BackendError` 且消息含关键字时算 PASS；
+给 `mark(name, ok, msg)` 传 `ok=False` 就会在末尾统计里算失败。
+**注意**：`motion.play_turn()` 会把 `MotionError` 吞掉并返回 `False`，
+要验「动作层拒绝」就用 `is False` 判，要验「错误原因」就直接调 `sim().call(...)`。
+
+### 6.2 第二层：主循环里的运行时自检
+
+| 位置 | 做什么 | 参数 |
+|---|---|---|
+| `vision.read_board()` | 每次读数都跑 `game_logic.is_legal()`：棋子数差值、双赢、颜色冲突、格子重叠。不自洽就 `ok=False` | — |
+| `main.read_verified()` | 读数不可信就重试，连续失败 → `Abort` 停下 | `MAX_VISION_RETRY=3` |
+| `main.wait_opponent()` | 对手回合：连续 N 次读数一致 **且** 蓝子数量对上，才算对手走完（v1 是画面一动就抢跑） | `WAIT_BOARD_STABLE_READS=3`、`WAIT_POLL_SEC` |
+| 落子后自检 | 放完一枚就重读棋盘，和预期比对，不符立刻 `Abort` | `VERIFY_AFTER_MOVE`（`--no-verify` 关闭） |
+| `Abort` 收尾 | 任何异常 → `stop()` → `go_home()` → 退出，手臂不会停在半空 | — |
+| 日志 | 全程写 `ttt.log`（决策、读数、每次动作、异常原因） | `--log FILE` |
+
+**为什么落子自检重要**：它能区分「棋子没到位（机械问题）」和「视觉映射反了（软件问题）」——
+两者都会导致棋盘和预期不符，但只有后者会在下一次读数里表现为整盘位移。
+
+### 6.3 第三层：虚拟硬件的物理约束（`sim/robot.py`）
+
+每个动作在**插值路径的每个中间点**都查，不是只看终点（`SIM_STEP=5mm`）。
+
+| 约束 | 判据 | 参数 |
+|---|---|---|
+| 够不着 | 末端到肩点距离 > L1+L2 | `SIM_LINK1/2`、`SIM_SHOULDER_*` |
+| 撞桌面 | 路径点 z < 5mm | 硬编码 0.005 |
+| 压进棋盘 | 末端/臂段到棋盘长方体的距离 < 该段半径 | `SIM_GRIPPER_RADIUS`、`SIM_ARM_RADIUS`（小臂越靠手腕越细） |
+| 两臂相撞 | 两臂线段最小距离 < 间隙 | `SIM_ARM_ARM_CLEARANCE=0.06` |
+| 扫到棋子 | 靠肘侧的路径点与棋子中心距离 < 臂半径+棋子半径 | `PIECE_RADIUS` |
+| 手里的子撞别的子 | 水平距 < 2R 且高差 < 棋子高度 | — |
+| 空爪/叠子 | 松爪时目标格已有棋子；或根本没夹到 | — |
+| 松爪太高 | 松爪点比落点高 > 0.03 | `SIM_MAX_RELEASE_HEIGHT` |
+| 相机遮挡 | 相机→棋子 的射线穿过手臂段 | 射线采样 24 点 |
+
+挡住的棋子不会被返回，`vision` 因此拿到 `ok=False`，主循环按 6.2 的流程重试或停下。
+
+### 6.4 出事时看哪几个词
+
+在 `ttt.log` 里搜这些（都是中文关键词，直接 grep）：
+
+```
+够不着        臂展不够 → 改目标点或 SIM_LINK
+撞到桌面      z 太小
+压进棋盘      末端/臂段太低 → 查 PLACE_Z_OFFSET、ABOVE_BOARD_Z
+两臂相撞      ARM_FOR_COL 选错手，或另一只臂没回安全位
+扫到棋子      平移高度太低 → ABOVE_BOARD_Z
+叠子          那一格其实有子 → 视觉漏判，或 AI 决策用了旧棋盘
+弹走          松爪太高 → PLACE_Z_OFFSET
+被手臂挡住    读数时手臂还在棋盘上方 → 回位逻辑
+棋局不自洽    视觉读数错（映射反了 / 漏子 / 重合）
+落子自检不符  棋子没到位，或坐标标定偏
+```
+
+---
+
+## 7. 版本历史
+
+| 版本 | 状态 | 关键变化 |
+|---|---|---|
+| v1 | 归档 | 参考实现。视觉按「每格查一次定位」用法不成立、错误被吞成 False、安全高度算错、等对手抢跑、屏幕未接入 |
+| v2 | 可用（未上真机） | 修上列 5 项；加干跑、落子自检、日志、屏幕接入 |
+| v3 | 主线 | v2 + `sim/` 虚拟硬件 + `selftest.py` 10 条自检 |
+
+细节见 `reports/改动说明.md`。
+
+---
+
+## 8. 想扩展的话
+
+- **加一种物理错误**：在 `sim/robot.py::_check_point` 或 `_tool_gripper_*` 里加判定并 `raise errors.BackendError("原因")`，
+  再在 `selftest.py` 里加一条 `expect_error`。
+- **换真机接口**：只改 `mcpclient.py`（协议层）或 `backend.py`（换后端），业务代码不动。
+- **换视觉**：只改 `vision.py::read_board`，返回值保持 `game_logic.ReadResult(board, ok, reason)`。
+- **换屏幕**：`display.py` 只要求 `post_board/post_message/post_turn/post_result/post_close` + `mainloop`，
+  换成网页/串口屏都行（换掉后主线程跑它的循环，工作线程只 post）。
+
+## 9. 安全边界
+
+- `stop()` 和 `go_home()` 在所有异常路径都会执行一次；但**它们本身也可能失败**，此时日志会写
+  「回安全位失败，手臂可能没回去」——看到这句必须人工确认手臂位置再继续。
+- 仿真通过 ≠ 真机安全。仿真用的是近似连杆与近似碰撞半径，不能替代现场低速试跑。
+- **令牌**：`code/v3-sim/config.py` 从环境变量读 `ROBOT_MCP_*` / `PHYSBRAIN_MCP_*`，
+  仓库里不留真值（见 `.env.example`）。`code/v1-original/` 与 `code/v2-fixed/` 里的
+  令牌与内网地址已清空，那两份是归档，跑之前自己填。
+  本仓库是公开的，**任何凭证都不要提交**；历史上如果有过凭证，请视为已泄露并轮换。
