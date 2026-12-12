@@ -23,6 +23,7 @@ import logging
 import pathlib
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -48,10 +49,40 @@ def _robot():
 
 
 def _physbrain():
-    import mcpclient            # 只有真机模式才需要，延迟导入
+    """视觉定位服务。真机是另一个 MCP 端点，仿真是同一个内存对象（见 backend）。"""
+    return backend.get_physbrain()
 
-    return mcpclient.get_client(config.PHYSBRAIN_MCP_URL,
-                                config.PHYSBRAIN_MCP_TOKEN, "physbrain")
+
+_CAPS: Optional[dict] = None
+
+
+async def probe() -> dict:
+    """调一次 pb_capabilities，确认服务在、能力符合预期。
+
+    文档建议每个 session 第一次调用先跑它 —— 比猜"这服务还能干啥"快。
+    """
+    global _CAPS
+    if _CAPS is not None:
+        return _CAPS
+    try:
+        data, _ = await _physbrain().call("pb_capabilities", {},
+                                          timeout=config.CALL_TIMEOUT_SEC)
+    except errors.BackendError as exc:
+        raise RuntimeError(f"pb_capabilities 调用失败：{exc}") from exc
+
+    if not data.get("ok"):
+        raise RuntimeError(f"pb_capabilities 返回异常：{data.get('reason') or data}")
+
+    limits = data.get("limits") or {}
+    if limits.get("targets_per_call", 1) != 1:
+        log.warning("这个端点一次能定位 %s 个目标，和文档写的 1 不一致，确认后再用",
+                    limits.get("targets_per_call"))
+    log.info("PhysBrain：model=%s 并发=%s 单图上限=%sMB targets_per_call=%s",
+             (data.get("model") or {}).get("name"),
+             limits.get("max_concurrent"), limits.get("max_image_mb"),
+             limits.get("targets_per_call"))
+    _CAPS = data
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -70,7 +101,9 @@ def _image_block(res) -> Optional[Any]:
 async def capture_image(save_path: Optional[str] = None) -> str:
     """拍一张当前画面存成文件。默认写系统临时目录（第一版写死 /tmp，Windows 上会炸）。
 
-    虚拟硬件不出图，走这里会明确报错 —— 那种模式请用 read_board() 的几何分支。
+    长边超过 config.PB_MAX_IMAGE_SIDE 就先缩小 —— 文档说更大不会更准、只会更慢，
+    还可能被服务拒（上限 12MB）。缩小在**存盘前**做，这样后面算格子用的尺寸
+    和送出去那张图始终是同一个，不会出现「坐标对不上图」。
     """
     res = await _robot().call_raw("get_camera_image", {}, timeout=config.CALL_TIMEOUT_SEC)
     block = _image_block(res)
@@ -87,7 +120,28 @@ async def capture_image(save_path: Optional[str] = None) -> str:
         os.close(fd)
     pathlib.Path(save_path).write_bytes(raw)
     log.debug("取图 %s（%d 字节）", save_path, len(raw))
+
+    _shrink_in_place(save_path)
     return save_path
+
+
+def _shrink_in_place(path: str) -> None:
+    limit = config.PB_MAX_IMAGE_SIDE
+    try:
+        from PIL import Image
+    except ImportError:
+        return
+    try:
+        with Image.open(path) as img:
+            w, h = img.size
+            if max(w, h) <= limit:
+                return
+            scale = limit / max(w, h)
+            img.resize((max(1, int(w * scale)), max(1, int(h * scale)),
+                        ), Image.LANCZOS).save(path)
+        log.info("图已从 %dx%d 缩到长边 %d 再送服务", w, h, limit)
+    except Exception as exc:                 # noqa: BLE001
+        log.warning("缩图失败，按原图送：%s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -120,34 +174,113 @@ def _parse_points(data: dict) -> List[Tuple[float, float]]:
     return points
 
 
-async def locate(image_path: str, target: str) -> List[Tuple[float, float]]:
-    """调一次 pb_locate，返回候选像素坐标列表（可能为空）。"""
+async def locate_raw(image_path: str, target: str) -> Tuple[dict, Optional[bytes]]:
+    """调一次 pb_locate，返回（完整返回, 标注图字节）。
+
+    照文档处理三件容易踩的事：
+      - 失败不抛异常，是 ok:false + reason → 这里把 reason 原样带出去；
+      - busy 时给 retry_after_s → 等一会儿重试，不丢请求；
+      - 标注图是"模型到底看了哪"的唯一证据 → 按需存盘。
+    """
     try:
         b64 = base64.b64encode(pathlib.Path(image_path).read_bytes()).decode()
     except OSError as exc:
         raise RuntimeError(f"读不到待识别的图 {image_path}：{exc}") from exc
 
-    last_exc: Optional[Exception] = None
-    for attempt in range(2):
+    last: Optional[dict] = None
+    for attempt in range(config.PB_RETRY_MAX + 1):
         try:
-            data, raw = await _physbrain().call(
+            res = await _physbrain().call_raw(
                 "pb_locate",
                 {"image_base64": b64, "target": target},
                 timeout=config.CALL_TIMEOUT_SEC,
             )
-            break
         except errors.BackendError as exc:
-            last_exc = exc
-            log.warning("pb_locate(%s) 第 %d 次失败：%s", target, attempt + 1, exc)
-            await asyncio.sleep(0.5)
-    else:
-        raise RuntimeError(f"pb_locate({target}) 连续失败：{last_exc}")
+            last = {"ok": False, "reason": str(exc), "raw": "transport"}
+            log.warning("pb_locate(%s) 第 %d 次传输失败：%s", target, attempt + 1, exc)
+            await asyncio.sleep(config.PB_RETRY_WAIT)
+            continue
 
-    if data.get("found") is False:
-        return []
-    points = _parse_points(data)
+        data = _parse_result(res)
+        if data.get("ok") is False:
+            reason = str(data.get("reason", ""))
+            wait = data.get("retry_after_s")
+            if "busy" in reason.lower() and attempt < config.PB_RETRY_MAX:
+                delay = float(wait) if isinstance(wait, (int, float)) else config.PB_RETRY_WAIT
+                log.info("pb_locate 忙（%s），%.1fs 后重试", reason, delay)
+                await asyncio.sleep(delay)
+                last = data
+                continue
+        return data, _annotated_bytes(res)
+
+    return last or {"ok": False, "reason": "pb_locate 连续失败"}, None
+
+
+def _parse_result(res) -> dict:
+    """MCP 结果 -> dict。取第一个 text 块当 JSON，解析不了就当成错误。"""
+    import json
+    for block in getattr(res, "content", None) or []:
+        if getattr(block, "type", "text") != "text":
+            continue
+        text = getattr(block, "text", "") or ""
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return {"ok": False, "reason": f"pb_locate 返回不是 JSON：{text[:200]}",
+                    "raw": text[:200]}
+        if isinstance(data, dict):
+            return data
+    return {"ok": False, "reason": "pb_locate 没有返回文本内容块", "raw": "empty"}
+
+
+def _annotated_bytes(res) -> Optional[bytes]:
+    block = _image_block(res)
+    if block is None:
+        return None
+    data = getattr(block, "data", None)
+    if not data:
+        return None
+    try:
+        return base64.b64decode(data)
+    except Exception:                        # noqa: BLE001
+        return None
+
+
+def _save_annotated(image_bytes: Optional[bytes], target: str) -> None:
+    if not image_bytes or not config.PB_ANNOTATED_DIR:
+        return
+    folder = pathlib.Path(config.PB_ANNOTATED_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%H%M%S")
+    name = f"{stamp}_{target.replace(' ', '_').replace('/', '_')}.png"
+    (folder / name).write_bytes(image_bytes)
+    log.info("标注图已存：%s", folder / name)
+
+
+async def locate(image_path: str, target: str) -> List[Tuple[float, float]]:
+    """调一次 pb_locate，返回候选像素坐标列表（0 或 1 个）。
+
+    文档写得清楚：一次调用只认一个目标，返回的是一个点。所以这里最多一个。
+    """
+    data, annotated = await locate_raw(image_path, target)
+    _save_annotated(annotated, target)
+
+    if data.get("ok") is False:
+        reason = str(data.get("reason", ""))
+        if "not present" in reason or "not found" in reason.lower() or not reason:
+            log.debug("pb_locate(%s) 未找到：%s", target, reason)
+            return []
+        raise RuntimeError(f"pb_locate({target}) 失败：{reason}")
+
+    if data.get("derived_from") == "bbox":
+        log.info("pb_locate(%s) 退化成框中心（derived_from=bbox），可信度低", target)
+
+    point = data.get("point_pixels")
+    if isinstance(point, dict) and point.get("x") is not None:
+        return [(float(point["x"]), float(point["y"]))]
+    points = _parse_points(data)             # 兜底：别的写法也认
     if not points:
-        log.debug("pb_locate(%s) 没有坐标字段，原始返回：%s", target, raw[:200])
+        log.debug("pb_locate(%s) 没有坐标字段，原始返回：%s", target, data.get("raw"))
     return points
 
 
@@ -221,8 +354,11 @@ def _crop(image_path: str, rect, out_path: str) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 async def read_board(image_path: Optional[str] = None) -> BoardRead:
-    if config.BACKEND == "sim":
-        return await _read_sim()
+    """读一次棋盘。真机和虚拟硬件走的是**同一条路**：出图 → 裁剪 → pb_locate → 格子。"""
+    try:
+        await probe()                      # 第一次先问服务能干什么（文档建议）
+    except Exception as exc:               # noqa: BLE001
+        return BoardRead(reason=f"定位服务不可用：{exc}")
 
     try:
         path = image_path or await capture_image()
@@ -244,42 +380,6 @@ async def read_board(image_path: Optional[str] = None) -> BoardRead:
     if not legal:
         return BoardRead(board, False, f"棋局不自洽：{why}", path)
     return BoardRead(board, True, "", path)
-
-
-async def _read_sim() -> BoardRead:
-    """虚拟硬件模式：不出图，直接拿场景里的几何坐标，但仍走 cell_of_point 的映射。
-
-    这样测的就不只是「棋子在哪」，还包括「像素到格子的映射有没有反」——
-    映射一拧，虚拟相机给的坐标就会被判到错误的格上，棋局立刻不自洽。
-    """
-    try:
-        data, _ = await _robot().call("get_board_state", {})
-    except errors.BackendError as exc:
-        return BoardRead(reason=f"虚拟硬件取状态失败：{exc}")
-
-    size = tuple(data.get("image_size") or config.SIM_IMAGE_SIZE)
-    rects = cell_rects(size)                    # type: ignore[arg-type]
-    board = game_logic.empty_board()
-
-    for item in data.get("points", []):
-        pixel = item.get("pixel") or (0.0, 0.0)
-        cell = cell_of_point((float(pixel[0]), float(pixel[1])), rects)
-        if cell is None:
-            return BoardRead(board, False,
-                             f"虚拟相机：有棋子的像素坐标 {pixel} 落在棋盘外")
-        if board[cell[0]][cell[1]] != 0:
-            return BoardRead(board, False, f"虚拟相机：{cell} 有两枚棋子（重叠）")
-        board[cell[0]][cell[1]] = int(item.get("owner", 1))
-
-    occluded = data.get("occluded") or []
-    if occluded:
-        return BoardRead(board, False,
-                         f"虚拟相机：{len(occluded)} 枚棋子被手臂挡住，看不清")
-
-    legal, why = game_logic.is_legal(board)
-    if not legal:
-        return BoardRead(board, False, f"棋局不自洽：{why}")
-    return BoardRead(board, True)
 
 
 async def _read_single(path: str) -> Tuple[List[List[int]], str]:

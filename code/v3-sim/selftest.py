@@ -108,17 +108,28 @@ async def main() -> int:
                                  "弹走")
     mark("在很高的地方松爪 → 报错", ok, msg)
 
-    # ── 7. 手臂挡住相机 → 读数不可信 ────────────────────────
+    # ── 7. 手臂挡住相机 → 视觉会漏，靠落子自检兜底 ───────────
     backend.reset_sim()
     motion._LAST = {"left": tuple(config.HOME_LEFT),
                     "right": tuple(config.HOME_RIGHT)}
     await sim().call("admin_place", {"owner": game_logic.RED, "row": 0, "col": 0})
+    truth, _ = await sim().call("get_board_state", {})
+    truth_board = game_logic.empty_board()
+    for item in truth.get("points", []):
+        cell = vision.cell_of_point(item["pixel"],
+                                    vision.cell_rects(config.SIM_IMAGE_SIZE))
+        if cell:
+            truth_board[cell[0]][cell[1]] = item["owner"]
+
     await sim().call("move_pose_linear",
                      {"arm": "right",
                       "pose": {"x": 0.40, "y": -0.10, "z": 0.100}})
     read = await vision.read_board()
-    mark("手臂挡住相机 → 读数判为不可信", read.ok is False and "挡住" in read.reason,
-         read.reason)
+    missed = (read.ok is False) or (read.board != truth_board)
+    mark("手臂挡住相机 → 视觉漏检（必须靠落子自检兜住）", missed,
+         f"真值 {game_logic.count(truth_board, game_logic.RED)} 红，"
+         f"读到 {game_logic.count(read.board, game_logic.RED)} 红"
+         + (f"；{read.reason}" if read.reason else ""))
 
     # ── 8. 手臂回位后读数恢复正常 ──────────────────────────
     await motion.go_home()
@@ -157,6 +168,62 @@ async def main() -> int:
     result = game_logic.winner(board)
     mark("一整局在虚拟硬件上走完（红 vs 最优蓝，应平局）",
          result == game_logic.DRAW, f"结果 {result}")
+
+    # ── 11. pb_capabilities 和《使用说明》一致 ──────────────
+    caps = await vision.probe()
+    limits = caps.get("limits") or {}
+    ok_caps = (caps.get("ok") is True
+               and limits.get("targets_per_call") == 1
+               and limits.get("max_concurrent") == 1
+               and set(caps.get("not_offered") or {}) >= {"multi_object"})
+    mark("pb_capabilities 与文档一致（单目标/单并发/无多目标）", ok_caps,
+         f"targets_per_call={limits.get('targets_per_call')} "
+         f"max_concurrent={limits.get('max_concurrent')}")
+
+    # ── 12. 用 image_path 调定位 → 必须被拒（远程写不进服务端 /tmp）──
+    data, _ = await sim().call("pb_locate",
+                               {"image_path": "/tmp/frame.jpg",
+                                "target": "the red cylinder"})
+    mark("image_path 调定位被拒（远程只能用 image_base64）",
+         data.get("ok") is False and "image_base64" in str(data.get("reason", "")),
+         str(data.get("reason", ""))[:80])
+
+    # ── 13. 空盘上找一个不存在的目标 → ok:false + not present，不抛异常 ──
+    backend.reset_sim()
+    motion._LAST = {"left": tuple(config.HOME_LEFT),
+                    "right": tuple(config.HOME_RIGHT)}
+    frame = await vision.capture_image()
+    blank, _ = await vision.locate_raw(frame, "the red cylinder")
+    mark("目标不在画面里 → ok:false 且说明 not present",
+         blank.get("ok") is False and "not present" in str(blank.get("reason", "")),
+         str(blank.get("reason", ""))[:80])
+
+    # ── 14. 服务忙（每组 1 并发）→ 按 retry_after_s 重试，请求不丢 ──
+    await sim().call("admin_place", {"owner": game_logic.RED, "row": 1, "col": 1})
+    frame = await vision.capture_image()
+    sim().pb_force_busy = 1
+    points = await vision.locate(frame, "the red cylinder")
+    mark("服务忙 → 自动重试后拿到点（不丢请求、不算错）", bool(points),
+         f"重试后得到 {len(points)} 个点")
+
+    # ── 15. 一色多子时 single 模式必漏（所以默认是 roi）──────────
+    backend.reset_sim()
+    motion._LAST = {"left": tuple(config.HOME_LEFT),
+                    "right": tuple(config.HOME_RIGHT)}
+    for cell in ((0, 0), (1, 1), (2, 2)):
+        await sim().call("admin_place", {"owner": game_logic.RED,
+                                         "row": cell[0], "col": cell[1]})
+    config.VISION_MODE = "single"
+    try:
+        single_read = await vision.read_board()
+    finally:
+        config.VISION_MODE = "roi"
+    red_seen = game_logic.count(single_read.board, game_logic.RED)
+    roi_read = await vision.read_board()
+    red_roi = game_logic.count(roi_read.board, game_logic.RED)
+    mark("single 模式一色三子只看到一枚 / roi 模式全看到",
+         red_seen < 3 and red_roi == 3,
+         f"single 看到 {red_seen} 枚，roi 看到 {red_roi} 枚")
 
     failed = [r for r in results if not r[1]]
     print(f"\n{len(results) - len(failed)}/{len(results)} 通过")

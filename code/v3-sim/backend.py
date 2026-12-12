@@ -33,6 +33,20 @@ def get_backend():
     return mcpclient.get_client(config.ROBOT_MCP_URL, config.ROBOT_MCP_TOKEN, "robot")
 
 
+def get_physbrain():
+    """拿到视觉定位服务。
+
+    注意它和"机器人后端"是两个不同的服务（真机上是两个端点），但仿真里是同一个对象：
+    SimBackend 同时冒充机器人和 PhysBrain，因为虚拟相机和虚拟定位本来就是一体。
+    """
+    if config.BACKEND == "sim":
+        return get_backend()
+
+    import mcpclient
+    return mcpclient.get_client(config.PHYSBRAIN_MCP_URL,
+                                config.PHYSBRAIN_MCP_TOKEN, "physbrain")
+
+
 def reset_sim() -> None:
     """换一局/重测时清掉仿真状态。"""
     global _sim

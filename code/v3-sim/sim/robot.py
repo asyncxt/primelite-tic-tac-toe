@@ -1,7 +1,8 @@
-"""虚拟硬件：内存里的双臂 + 棋盘 + 棋子。
+"""虚拟硬件：内存里的双臂 + 棋盘 + 棋子 + 相机 + PhysBrain 定位服务。
 
-它冒充真机那个 MCP server 的工具集（move_pose_linear / gripper_* / arm / stop），
-所以 motion.py 一行不用改，只是拿到的是这个对象而不是网络客户端。
+它冒充真机那套工具（move_pose_linear / gripper_* / arm / stop），加上相机
+（get_camera_image）和视觉定位（pb_capabilities / pb_locate），所以 motion.py 和
+vision.py 一行不用改，只是拿到的是这个对象而不是网络客户端。
 
 检查的都是「物理错误」：
   - 够不着（两连杆伸展范围）
@@ -11,10 +12,10 @@
   - 空爪放置 → 那一格其实是空的
   - 叠子（往已经有的格子放）
   - 松爪高度太高（棋子会弹走）
-  - 相机被手臂挡住（视觉读不到 → 返回 ok=False，让主循环停下复核）
 
-不出图：视觉那边直接按几何算像素坐标，仍然走 vision.cell_of_point 的映射，
-所以“映射反了”这类错一样能测出来。
+视觉这条链**真的走图像**：相机（sim/camera.py）画一张图，定位服务（sim/physbrain.py）
+在图里找色块。手臂盖住棋子就是盖住了，于是「视觉被自己挡住」自然出现，不需要特判。
+`get_board_state` 只作为自检用的地面真值，业务代码不走它。
 """
 
 from __future__ import annotations
@@ -24,10 +25,12 @@ import json
 import logging
 import math
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
 import config
 import errors
+from sim import camera, physbrain
 from sim import world
 from sim.world import Vec
 
@@ -84,10 +87,16 @@ class SimBackend:
         self._lock = asyncio.Lock()
         self.move_count = 0
         self.errors: List[str] = []
+        self.pb_force_busy = 0          # 置 1 让下一次 pb_locate 返回 busy（自检用）
 
     # ── 对外接口 ────────────────────────────────────────────
     async def call(self, tool: str, args: Optional[dict] = None,
                    timeout: Optional[float] = None) -> Tuple[dict, str]:
+        if tool.startswith("pb_"):
+            payload = await self._pb(tool, args or {})
+            clean = {k: v for k, v in payload.items() if k != "annotated_base64"}
+            return clean, json.dumps(clean, ensure_ascii=False)
+
         handler = getattr(self, f"_tool_{tool}", None)
         if handler is None:
             raise errors.BackendError(f"虚拟硬件没有 {tool} 这个工具")
@@ -104,8 +113,66 @@ class SimBackend:
         return {"ok": True}
 
     async def _tool_get_camera_image(self, args: dict) -> dict:
-        raise errors.BackendError(
-            "虚拟硬件不出图：视觉请走 get_board_state（几何坐标）")
+        jpeg = camera.render(self)
+        import base64
+        return {"ok": True, "image_base64": base64.b64encode(jpeg).decode(),
+                "format": "jpeg", "image": {"width": config.SIM_IMAGE_SIZE[0],
+                                            "height": config.SIM_IMAGE_SIZE[1]}}
+
+    # ── 视觉定位（冒充 PhysBrain 1.5 的两个工具）──────────────
+    async def _pb(self, tool: str, args: dict) -> dict:
+        if tool == "pb_capabilities":
+            return physbrain.capabilities()
+        if tool != "pb_locate":
+            raise errors.BackendError(f"虚拟 PhysBrain 没有 {tool} 这个工具")
+
+        if args.get("image_path"):
+            return {"ok": False, "target": args.get("target", ""), "raw": "path refused",
+                    "reason": ("image_path 只认服务端 /tmp 下的文件；远程调用请用 "
+                               "image_base64")}
+        image_b64 = args.get("image_base64") or ""
+        if not image_b64:
+            return {"ok": False, "target": args.get("target", ""), "raw": "no image",
+                    "reason": "pb_locate 需要 image_base64 或服务端 image_path"}
+
+        busy = self.pb_force_busy
+        if busy:
+            self.pb_force_busy = 0
+        return physbrain.locate(image_b64, str(args.get("target", "")),
+                                min_area=config.SIM_PB_MIN_BLOB_AREA,
+                                force_busy=busy)
+
+    @staticmethod
+    def _pb_annotated(payload: dict) -> Optional[str]:
+        return payload.get("annotated_base64")
+
+    async def call_raw(self, tool: str, args: Optional[dict] = None,
+                       timeout: Optional[float] = None):
+        """冒充 MCP 的 content 块返回（vision.capture_image 读的就是这个）。"""
+        args = args or {}
+        if tool == "get_camera_image":
+            data = await self._tool_get_camera_image(args)
+            return SimpleNamespace(content=[
+                SimpleNamespace(type="image", mimeType="image/jpeg",
+                                data=data["image_base64"]),
+                SimpleNamespace(type="text",
+                                text=json.dumps({k: v for k, v in data.items()
+                                                 if k != "image_base64"})),
+            ])
+
+        if tool.startswith("pb_"):
+            payload = await self._pb(tool, args)
+            clean = {k: v for k, v in payload.items() if k != "annotated_base64"}
+            blocks = [SimpleNamespace(type="text",
+                                      text=json.dumps(clean, ensure_ascii=False))]
+            annotated = self._pb_annotated(payload)
+            if annotated:
+                blocks.append(SimpleNamespace(type="image", mimeType="image/png",
+                                              data=annotated))
+            return SimpleNamespace(content=blocks)
+
+        data, raw = await self.call(tool, args, timeout)
+        return SimpleNamespace(content=[SimpleNamespace(type="text", text=raw)])
 
     # ── 运动 ────────────────────────────────────────────────
     async def _tool_move_pose_linear(self, args: dict) -> dict:
