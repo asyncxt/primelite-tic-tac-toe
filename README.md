@@ -89,6 +89,7 @@ code/
     script_dsl.py         伪代码 → 机器人动作（解析 + 校验 + 干跑）
     demo.script           伪代码示例，11 个动作
     tools/run_script.py   跑伪代码脚本，--dry-run 不碰硬件，--out 出轨迹图
+face/                      ★ 机器人脸部屏：Windows C# 独立 exe，文本文件驱动表情与字幕
 logs/                     开发日志，一天一篇
 reports/                  报告（含 改动说明.md：v1→v2 的逐条改动）
 assets/                   图片、手册等素材
