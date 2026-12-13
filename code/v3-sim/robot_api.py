@@ -76,6 +76,15 @@ class Backend:
         """说一句话。真机接 TTS，替身打印。"""
         raise NotImplementedError
 
+    async def wait_motion_done(self, arm: str, timeout: float = 30.0) -> None:
+        """**等到这条臂真的停下来**。命令返回 ≠ 动作做完。
+
+        上一个 set_joint / move_cart 只是「已受理」，机械臂还在路上。
+        下一步一定要等这个返回，否则会在上一段没走完的时候下发下一段——
+        轻则路径串了，重则两段叠加甩出去。
+        """
+        raise NotImplementedError
+
 
 # ---------------------------------------------------------------------------
 # 替身：不用硬件，屏幕当棋盘
@@ -110,6 +119,7 @@ class StubBackend(Backend):
         self._display = display
         self._quiet = quiet
         self._hook = log_hook          # 每条调用往屏幕上打一行
+        self._busy: Dict[str, float] = {arm: 0.0 for arm in ARMS}   # 这条臂忙到什么时候
         self._t0 = time.time()
         self.started = False
         self.move_count = 0
@@ -146,12 +156,17 @@ class StubBackend(Backend):
         if not lo <= deg <= hi:
             raise ValueError(f"{arm} 的 {joint} 目标 {deg:.1f}° 超出限位 [{lo}, {hi}]")
         self._trace(f"set_joint {arm}.{joint} {deg:.1f} v{speed:g}")
+        delta = abs(float(deg) - self._joints[arm][joint])
+        self._mark_busy(arm, delta / (self.JOINT_SPEED_DEG_S * max(0.05, speed)) + self.SETTLE_SEC)
         self._joints[arm][joint] = float(deg)
         self.joint_calls += 1
 
     async def move_cart(self, arm: str, x_mm: float, y_mm: float, z_mm: float,
                         speed: float = 0.3) -> None:
         self._trace(f"move_cart {arm} ({x_mm:.0f},{y_mm:.0f},{z_mm:.0f}) v{speed:g}")
+        cx, cy, cz = self._cart.get(arm, (0.0, 0.0, 0.0))
+        dist = ((x_mm - cx) ** 2 + (y_mm - cy) ** 2 + (z_mm - cz) ** 2) ** 0.5
+        self._mark_busy(arm, dist / (self.CART_SPEED_MM_S * max(0.05, speed)) + self.SETTLE_SEC)
         self.move_count += 1
         self._cart[arm] = (x_mm, y_mm, z_mm)
 
@@ -161,6 +176,7 @@ class StubBackend(Backend):
     async def set_gripper(self, arm: str, opening: float) -> None:
         opening = max(0.0, min(1.0, float(opening)))
         self._trace(f"gripper {arm} {opening:.2f}")
+        self._mark_busy(arm, self.GRIPPER_SEC)
         self._joints[arm]["gripper"] = opening * 100.0
 
     async def read_board(self) -> List[List[int]]:
@@ -188,6 +204,29 @@ class StubBackend(Backend):
                 self._display.post_message(text)
             except Exception:
                 pass
+
+    # ---- 运动时长：让 await 有真实意义 ----
+
+    # v=1.0 时的名义速度。真机接上以后按实测改这两个数，别信这里的。
+    CART_SPEED_MM_S = 250.0
+    JOINT_SPEED_DEG_S = 120.0
+    GRIPPER_SEC = 0.3
+    SETTLE_SEC = 0.2
+
+    def _mark_busy(self, arm: str, duration: float) -> None:
+        until = time.time() + max(0.0, duration)
+        self._busy[arm] = max(self._busy.get(arm, 0.0), until)
+
+    async def wait_motion_done(self, arm: str, timeout: float = 30.0) -> None:
+        """等这条臂停下来。命令只是受理，这一段才是「真的到位」。"""
+        remain = self._busy.get(arm, 0.0) - time.time()
+        if remain <= 0:
+            return
+        if remain > timeout:
+            raise TimeoutError(f"{arm} 臂 {timeout:.0f}s 还没停，卡住了")
+        self._trace(f"wait_motion_done {arm} {remain:.2f}s")
+        await asyncio.sleep(remain)
+        self._busy[arm] = 0.0
 
     def _check(self, arm: str, joint: str) -> None:
         if arm not in ARMS:
@@ -269,6 +308,23 @@ class McpBackend(Backend):
     async def say(self, text: str) -> None:
         raise NotImplementedError("接真机：接 TTS；先 print 也能跑。")
 
+    async def wait_motion_done(self, arm: str, timeout: float = 30.0) -> None:
+        raise NotImplementedError(
+            "接真机：**这是最容易漏的一个缺口**。set_joint / move_cart 只是「受理」，"
+            "机械臂还在路上，必须在这里等到真的停稳再返回，否则下一段会在没走完时下发，"
+            "两段指令叠在一起。三种写法，按你手上有什么选：\n"
+            "  (a) 有状态话题：订阅 /lite_move_controller 的状态，"
+            "目标位姿与实际位姿差小于容差、且连续两次采样不变 → 认为到位；\n"
+            "  (b) 只有读数：循环 get_joint 全关节，|实际-目标| < 0.5° 且两次采样完全相同 → 到位；\n"
+            "  (c) 只有阻塞式工具：如果 MCP 那个工具本身是收到即返回，就不能靠它，"
+            "退回 (b)。\n"
+            "注意别踩的坑：\n"
+            "  · 别用固定 sleep 代替——慢动作会截断、快动作会白等；\n"
+            "  · 电机掉线时 ros2_control 会用新时间戳重发冻结帧，"
+            "「读数不变」也可能是假的，要同时查整臂是否全零、是否整段完全一致；\n"
+            "  · 超过 timeout 必须抛错，不要无限等——卡死时人要知道是哪条臂卡住了；\n"
+            "  · CAN 侧 BUS-OFF 时读数也不会变，先看 can state，别当成动作慢。")
+
 
 # ---------------------------------------------------------------------------
 # 高层动作：点位表 + 低层原语 → 一套能用的动作
@@ -284,6 +340,8 @@ class Robot:
     V_TRAVEL = 0.5
     V_APPROACH = 0.25
     V_GRIP = 0.2
+    # 单段动作最多等多久；超了就是卡住，报错交给人
+    MOVE_TIMEOUT = 30.0
 
     def __init__(self, backend: Backend, points: Points, arm: str = "left"):
         self.b = backend
@@ -307,14 +365,19 @@ class Robot:
     # ---- 位姿动作 ----
 
     async def _goto(self, point: Point, speed: float = V_TRAVEL) -> None:
-        """到点位。有点位自带的关节角就逐个关节下发，否则走笛卡尔。"""
+        """到点位。有点位自带的关节角就逐个关节下发，否则走笛卡尔。
+
+        下发完必须等这条臂停稳——命令只是受理，这一步才是真的到位。
+        """
         if point.joints:
             for joint in JOINTS:
                 key = f"{self.arm}.{joint}"
                 if key in point.joints:
                     await self.b.set_joint(self.arm, joint, point.joints[key], speed)
+                    await self.b.wait_motion_done(self.arm, self.MOVE_TIMEOUT)
         else:
             await self.b.move_cart(self.arm, point.x, point.y, point.z, speed)
+            await self.b.wait_motion_done(self.arm, self.MOVE_TIMEOUT)
 
     async def go_rest(self) -> None:
         await self._goto(self.p.rest, self.V_TRAVEL)
@@ -326,9 +389,11 @@ class Robot:
 
     async def open_gripper(self) -> None:
         await self.b.set_gripper(self.arm, 1.0)
+        await self.b.wait_motion_done(self.arm, self.MOVE_TIMEOUT)
 
     async def close_gripper(self) -> None:
         await self.b.set_gripper(self.arm, 0.0)
+        await self.b.wait_motion_done(self.arm, self.MOVE_TIMEOUT)
 
     async def pick_cap(self) -> None:
         """取子：开到取子点上方 → 落下去 → 夹 → 抬起来。
