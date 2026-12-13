@@ -101,7 +101,7 @@ class StubBackend(Backend):
         "gripper": (0.0, 100.0),          # 当成 0..100 的开合百分比，和真机同口径
     }
 
-    def __init__(self, display=None, quiet: bool = False):
+    def __init__(self, display=None, quiet: bool = False, log_hook=None):
         self._joints: Dict[str, Dict[str, float]] = {
             arm: {j: 0.0 for j in JOINTS} for arm in ARMS
         }
@@ -109,16 +109,31 @@ class StubBackend(Backend):
         self._board = game_logic.empty_board()
         self._display = display
         self._quiet = quiet
+        self._hook = log_hook          # 每条调用往屏幕上打一行
+        self._t0 = time.time()
         self.started = False
         self.move_count = 0
         self.joint_calls = 0
 
+    def _trace(self, line: str) -> None:
+        """真实函数调用日志：一进方法就打，不是事后总结。"""
+        text = f"{time.time() - self._t0:6.1f}s  {line}"
+        if not self._quiet:
+            print(f"    {text}")
+        if self._hook is not None:
+            try:
+                self._hook(text)
+            except Exception:
+                pass
+
     async def connect(self) -> None:
+        self._trace("connect()")
         self.started = True
         log.info("替身后端就绪：关节 %d 个，屏幕 %s",
                  len(ARMS) * len(JOINTS), "已接" if self._display else "无")
 
     async def close(self) -> None:
+        self._trace("close()")
         self.started = False
 
     async def get_joint(self, arm: str, joint: str) -> float:
@@ -130,31 +145,30 @@ class StubBackend(Backend):
         lo, hi = self.LIMITS[joint]
         if not lo <= deg <= hi:
             raise ValueError(f"{arm} 的 {joint} 目标 {deg:.1f}° 超出限位 [{lo}, {hi}]")
+        self._trace(f"set_joint {arm}.{joint} {deg:.1f} v{speed:g}")
         self._joints[arm][joint] = float(deg)
         self.joint_calls += 1
-        if not self._quiet:
-            log.debug("关节 %s.%s → %.1f°（speed %.2f）", arm, joint, deg, speed)
 
     async def move_cart(self, arm: str, x_mm: float, y_mm: float, z_mm: float,
                         speed: float = 0.3) -> None:
+        self._trace(f"move_cart {arm} ({x_mm:.0f},{y_mm:.0f},{z_mm:.0f}) v{speed:g}")
         self.move_count += 1
         self._cart[arm] = (x_mm, y_mm, z_mm)
-        if not self._quiet:
-            log.debug("末端 %s → (%.1f, %.1f, %.1f) mm", arm, x_mm, y_mm, z_mm)
 
     def get_cart(self, arm: str):
         return self._cart.get(arm)
 
     async def set_gripper(self, arm: str, opening: float) -> None:
         opening = max(0.0, min(1.0, float(opening)))
+        self._trace(f"gripper {arm} {opening:.2f}")
         self._joints[arm]["gripper"] = opening * 100.0
-        if not self._quiet:
-            log.debug("夹爪 %s → %.0f%%", arm, opening * 100)
 
     async def read_board(self) -> List[List[int]]:
+        self._trace("read_board()")
         return game_logic.clone(self._board)
 
     async def show_board(self, board: List[List[int]], message: str = "") -> None:
+        self._trace("show_board 3x3" + (f" msg={message[:14]}" if message else ""))
         self._board = game_logic.clone(board)
         if self._display is not None:
             try:
@@ -168,8 +182,7 @@ class StubBackend(Backend):
                      f"\n  {message}" if message else "")
 
     async def say(self, text: str) -> None:
-        if not self._quiet:
-            log.info("说：%s", text)
+        self._trace(f"say {text[:16]}")
         if self._display is not None:
             try:
                 self._display.post_message(text)

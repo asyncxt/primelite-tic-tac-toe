@@ -117,14 +117,22 @@ class Flow:
 
     def __init__(self, robot: robot_api.Robot, backend: robot_api.Backend,
                  board: Optional[Board] = None, demo_human: bool = False,
-                 who_first: str = "robot", quiet: bool = False):
+                 who_first: str = "robot", quiet: bool = False, pace: float = 0.0):
         self.robot = robot
         self.b = backend
         self.board: Board = game_logic.clone(board) if board else game_logic.empty_board()
         self.demo_human = demo_human
         self.who_first = who_first
         self.quiet = quiet
+        self.pace = max(0.0, float(pace))     # 两手之间至少隔这么久（秒）
         self._last_said = ""
+
+    async def _pace(self) -> None:
+        """两手之间的间隔。"""
+        if self.pace > 0:
+            if not self.quiet:
+                print(f"  … 等 {self.pace:.0f} 秒")
+            await asyncio.sleep(self.pace)
 
     # ---- 说话（同一句不连着说两次）----
 
@@ -187,7 +195,7 @@ class Flow:
         want = game_logic.count(before, HUMAN) + 1
 
         if self.demo_human:
-            await asyncio.sleep(0.05)
+            await self._pace()                     # 代下的“人”也隔这么久落子
             board = self._simulate_human_move(before)
             await self.b.show_board(board)
             return board
@@ -251,6 +259,7 @@ class Flow:
 
             # 2. 算下一手 + 说一句
             row, col = self.choose_move()
+            await self._pace()
             await self.say(self.describe_move(row, col), cell=cell_name(row, col))
 
             # 3. 在现实世界里落子
@@ -267,7 +276,6 @@ class Flow:
                 await self.say(SAW_MOVE, cell=cell_name(*added))
                 if game_logic.winner(self.board) == HUMAN:
                     await self.say(HUMAN_THREAT)
-
         winner = game_logic.winner(self.board)
         last = ""
         line = game_logic.winning_line(self.board)
@@ -287,15 +295,19 @@ class Flow:
 
 # ---------------------------------------------------------------------------
 
-def build_display(kind: str):
-    """头部屏幕。替身时把对手颜色改成绿色，方便一眼分清谁是谁。"""
+def build_display(kind: str, screen: int = 2):
+    """头部屏幕。
+
+    dev  = 投到机器人那块屏：左边棋盘（红=机器人 绿=人），右边真实函数调用日志
+    real = 只给对局者看的状态屏（display.HeadDisplay，原配色）
+    none = 不开屏
+    """
     if kind == "none":
         return None
+    if kind == "dev":
+        import screen_board
+        return screen_board.RobotScreen(screen=screen)
     import display as display_mod
-    if kind == "stub":
-        # 红=机器人，绿=人；符号也换掉，投到投影仪上分得清
-        display_mod.COLORS[2] = "#3ddc84"
-        display_mod.SYMBOLS[2] = "●"
     try:
         return display_mod.HeadDisplay()
     except Exception as exc:
@@ -312,9 +324,10 @@ async def amain(args) -> int:
             print("  -", p)
         return 2
 
+    screen = build_display(args.display, args.screen)
     if args.stub:
-        backend = robot_api.StubBackend(display=build_display(args.display),
-                                        quiet=args.quiet_joints)
+        backend = robot_api.StubBackend(display=screen, quiet=args.quiet_joints,
+                                        log_hook=getattr(screen, "post_log", None))
     else:
         import config
         backend = robot_api.McpBackend(config.ROBOT_MCP_URL, config.ROBOT_MCP_TOKEN)
@@ -329,10 +342,36 @@ async def amain(args) -> int:
         board = game_logic.empty_board()
     robot = robot_api.Robot(backend, pts, arm=args.arm)
     flow = Flow(robot, backend, board=board, demo_human=args.demo_human,
-                who_first=args.who_first, quiet=args.quiet)
+                who_first=args.who_first, quiet=args.quiet, pace=args.pace)
 
     print(f"点位表：{args.points}（{len(pts.keys())} 个点）")
     print("负责落子的臂：", args.arm)
+    if args.pace:
+        print(f"每手间隔：{args.pace:.0f} 秒")
+
+    # 有窗口时：工作线程跑棋局，主线程跑 tkinter 的事件循环——
+    # tkinter 不占住主线程就不会重绘，所以这两件事必须分开。
+    if args.window and screen is not None:
+        import threading
+        box = {}
+
+        def worker() -> None:
+            try:
+                box["code"] = asyncio.run(_run_flow(flow, robot))
+            finally:
+                screen.post_message("本局结束")
+                screen.post_close()
+
+        th = threading.Thread(target=worker, daemon=True)
+        th.start()
+        screen.mainloop()                       # 关窗口就退出
+        th.join(timeout=5)
+        return int(box.get("code", 0))
+
+    return await _run_flow(flow, robot)
+
+
+async def _run_flow(flow: "Flow", robot: robot_api.Robot) -> int:
     try:
         return await flow.run()
     except NotImplementedError as exc:
@@ -357,8 +396,10 @@ def main(argv=None) -> int:
 
     ap = argparse.ArgumentParser(description="井字棋陪伴机器人：一局完整流程")
     ap.add_argument("--stub", action="store_true", help="用替身后端（屏幕当棋盘，不动真机）")
-    ap.add_argument("--display", default="stub", choices=["stub", "real", "none"],
-                    help="屏幕：stub=红绿配色替身 real=原配色 none=不显示")
+    ap.add_argument("--display", default="dev", choices=["dev", "real", "none"],
+                    help="屏幕：dev=机器人那块屏（棋盘+调用日志） real=状态屏 none=不开")
+    ap.add_argument("--screen", type=int, default=2,
+                    help="投到第几块屏（默认 2 = 第三块，机器人头部那块）")
     ap.add_argument("--points", default="points.json", help="点位表路径")
     ap.add_argument("--board", default="", help="开局局面，9 个字符，1=机器人 2=人 .=空")
     ap.add_argument("--who-first", default="robot", choices=["robot", "human"],
@@ -367,6 +408,10 @@ def main(argv=None) -> int:
     ap.add_argument("--demo-human", action="store_true",
                     help="替身模式下由程序代人下棋，用来跑通整局")
     ap.add_argument("--quiet", action="store_true", help="不打印台词，只打状态")
+    ap.add_argument("--pace", type=float, default=0.0,
+                    help="每手之间至少隔几秒（默认 0，演示用 15）")
+    ap.add_argument("--window", action="store_true",
+                    help="开一个窗口显示棋盘（主线程跑 tkinter，棋局在后台线程）")
     ap.add_argument("--quiet-joints", action="store_true", help="不打印关节级调试日志")
     ap.add_argument("--allow-bad-points", action="store_true", help="点位表有问题也照跑")
     args = ap.parse_args(argv)
