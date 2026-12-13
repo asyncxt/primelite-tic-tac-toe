@@ -299,6 +299,39 @@ image_base64  用了 image_path 调远程服务 → 改成传 base64
 ## 8. 想扩展的话
 
 - **写新动作**：用伪代码，见 8.1；只有真要加原语时才动 `motion.py`。
+- **跑一整局 / 换真机**：见 8.2，接口替换清单在 `docs/接口替换说明.md`。
+
+### 8.2 一局完整流程（`flow.py`）+ 点位表
+
+```bash
+python flow.py --stub --demo-human          # 屏幕当棋盘，对手由程序代下，整局跑得完
+python flow.py --stub --board "121......"   # 指定开局，机器人在屏幕上点
+python flow.py                              # 接真机（McpBackend 还是空壳，会明确报错）
+```
+
+流程：**开始 → 读棋盘状态 → 算下一手（minimax）→ 落子 → 等人下完 → 循环 → 结束 → 回初始位**，
+每一步配一句按局面挑的台词（能赢 / 必须挡 / 平常一手 / 等人 / 看到了）。
+
+针对「一动位置就不行」，核心改动是**只记点位、不记轨迹**：
+
+- `points.json` 存 `rest`（初始位）、`supply`（取子点）、`observe`（观察位）、
+  `board.行,列` 九格格心，单位 mm，原点在基座。
+- 动作形状由程序算（`pick_cap` / `place_cap` 都是显式的关节/末端指令），位置由点位给。
+  棋盘挪了、桌子换了，重打点位即可，动作一行不用改。
+- 打点工具：
+
+```bash
+python tools/record_points.py --list                    # 看现有点位
+python tools/record_points.py --set board.1,1 500 0 240 # 直接写坐标
+python tools/record_points.py --from-corners            # 量三个角，其余六格推出来
+python tools/record_points.py --shift 0 0 -10           # 整体平移，桌子垫高了就用它
+```
+
+现在 `points.json` 里全是**设计值**，真机必须重打一遍。
+
+`robot_api.py` 分两层：低层原语（`Backend`，9 个 async 方法，**这是要换成真机的那层**）
+和高层动作（`Robot`，不用换）。替身 `StubBackend` 把头部屏幕当棋盘，
+用红圈/绿圈表示落子，关节是内存里的数字；`StubBackend.wiggle()` 可以把 8 个关节逐个动一遍。
 
 ### 8.1 用伪代码指定机器人动作
 

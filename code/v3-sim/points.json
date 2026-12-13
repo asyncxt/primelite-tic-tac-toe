@@ -1,0 +1,95 @@
+{
+  "meta": {
+    "version": 1,
+    "unit": "mm",
+    "frame": "origin at robot base; x forward, y left, z up",
+    "status": "DESIGN VALUES — 全部是设计值，未实测。真机必须用 tools/record_points.py 重打一遍",
+    "reference": "瓶盖直径约 30mm，格心间距设计 100mm；实测后替换"
+  },
+  "points": {
+    "board.0,0": {
+      "x": 400,
+      "y": -100,
+      "z": 240,
+      "gripper": 1.0,
+      "note": "格心 (row=0, col=0)"
+    },
+    "board.0,1": {
+      "x": 400,
+      "y": 0,
+      "z": 240,
+      "gripper": 1.0,
+      "note": "格心 (row=0, col=1)"
+    },
+    "board.0,2": {
+      "x": 400,
+      "y": 100,
+      "z": 240,
+      "gripper": 1.0,
+      "note": "格心 (row=0, col=2)"
+    },
+    "board.1,0": {
+      "x": 500,
+      "y": -100,
+      "z": 240,
+      "gripper": 1.0,
+      "note": "格心 (row=1, col=0)"
+    },
+    "board.1,1": {
+      "x": 500,
+      "y": 0,
+      "z": 240,
+      "gripper": 1.0,
+      "note": "格心 (row=1, col=1)"
+    },
+    "board.1,2": {
+      "x": 500,
+      "y": 100,
+      "z": 240,
+      "gripper": 1.0,
+      "note": "格心 (row=1, col=2)"
+    },
+    "board.2,0": {
+      "x": 600,
+      "y": -100,
+      "z": 240,
+      "gripper": 1.0,
+      "note": "格心 (row=2, col=0)"
+    },
+    "board.2,1": {
+      "x": 600,
+      "y": 0,
+      "z": 240,
+      "gripper": 1.0,
+      "note": "格心 (row=2, col=1)"
+    },
+    "board.2,2": {
+      "x": 600,
+      "y": 100,
+      "z": 240,
+      "gripper": 1.0,
+      "note": "格心 (row=2, col=2)"
+    },
+    "observe": {
+      "x": 0,
+      "y": 0,
+      "z": 340,
+      "gripper": 0.5,
+      "note": "观察位：手臂让开头部相机"
+    },
+    "rest": {
+      "x": 0,
+      "y": 0,
+      "z": 380,
+      "gripper": 0.5,
+      "note": "两臂收拢位（各臂关节角放 joints，键带 left./right. 前缀）"
+    },
+    "supply": {
+      "x": 300,
+      "y": 0,
+      "z": 250,
+      "gripper": 1.0,
+      "note": "取子点：瓶盖堆"
+    }
+  }
+}

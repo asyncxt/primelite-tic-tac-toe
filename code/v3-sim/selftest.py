@@ -71,7 +71,8 @@ async def main() -> int:
     # ── 2. 压进棋盘要报错 ──────────────────────────────────
     ok, msg = await expect_error(
         sim().call("move_pose_linear",
-                   {"arm": "right", "pose": {"x": 0.45, "y": 0.00, "z": 0.030}}),
+                   {"arm": "right",
+                    "pose": {"x": 0.45, "y": 0.00, "z": config.BOARD_TOP_Z - 0.010}}),
         "压进棋盘")
     mark("夹爪压进棋盘 → 报错", ok, msg)
 
@@ -103,7 +104,8 @@ async def main() -> int:
                      {"arm": "right", "pose": dict(zip("xyz", config.PIECE_PICKUP))})
     await sim().call("gripper_close", {"arm": "right"})
     await sim().call("move_pose_linear",
-                     {"arm": "right", "pose": {"x": 0.40, "y": -0.10, "z": 0.250}})
+                     {"arm": "right",
+                      "pose": {"x": 0.40, "y": -0.10, "z": config.BOARD_PIECE_Z + 0.10}})
     ok, msg = await expect_error(sim().call("gripper_open", {"arm": "right"}),
                                  "弹走")
     mark("在很高的地方松爪 → 报错", ok, msg)
@@ -123,7 +125,7 @@ async def main() -> int:
 
     await sim().call("move_pose_linear",
                      {"arm": "right",
-                      "pose": {"x": 0.40, "y": -0.10, "z": 0.100}})
+                      "pose": {"x": 0.40, "y": -0.10, "z": config.BOARD_PIECE_Z + 0.02}})
     read = await vision.read_board()
     missed = (read.ok is False) or (read.board != truth_board)
     mark("手臂挡住相机 → 视觉漏检（必须靠落子自检兜住）", missed,
