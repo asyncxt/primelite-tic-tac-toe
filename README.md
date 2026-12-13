@@ -1,4 +1,4 @@
-﻿# PrimeLite 井字棋 · 部署与检查手册
+# PrimeLite 井字棋 · 部署与检查手册
 
 > 这份文档写给「接手的人或 AI」看的：按顺序照做就能跑起来，跑不起来时知道该看哪一行日志。
 > 如果你只读一段，读 **第 6 节 检查程序** —— 这个项目的核心不是下棋，是**在真机出问题之前把问题抓出来**。
@@ -86,6 +86,9 @@ code/
     config.py             ★ 所有可调数值都在这
     sim/world.py          几何：向量、距离、两连杆 IK、相机投影
     sim/robot.py          虚拟机器人：工具集 + 物理检查
+    script_dsl.py         伪代码 → 机器人动作（解析 + 校验 + 干跑）
+    demo.script           伪代码示例，11 个动作
+    tools/run_script.py   跑伪代码脚本，--dry-run 不碰硬件，--out 出轨迹图
 logs/                     开发日志，一天一篇
 reports/                  报告（含 改动说明.md：v1→v2 的逐条改动）
 assets/                   图片、手册等素材
@@ -294,6 +297,54 @@ image_base64  用了 image_path 调远程服务 → 改成传 base64
 ---
 
 ## 8. 想扩展的话
+
+- **写新动作**：用伪代码，见 8.1；只有真要加原语时才动 `motion.py`。
+
+### 8.1 用伪代码指定机器人动作
+
+`script_dsl.py` 把纯文本脚本逐行翻成 `motion.py` 的调用。写动作不用改 Python：
+
+```
+# demo.script
+home                 # 两臂回安全位
+open right           # 右手张爪
+pick right           # 去取子区抓一个子
+place right 1 1      # 落到正中间
+close right
+wait 0.2
+goto 2 2             # 完整一回合（取子 → 落子 → 回位）
+```
+
+动词表：
+
+| 动词 | 参数 | 作用 |
+|---|---|---|
+| `home` | — | 两臂回安全位 |
+| `open` / `close` | `[left\|right]` | 张开 / 闭合夹爪，默认 right |
+| `pick` | `[left\|right]` | 去取子区抓一个子 |
+| `place` | `<arm> <row> <col>` | 把子放到 (row,col)，行列都是 0..2 |
+| `move` | `<arm> <x> <y> <z>` | 直接到点（走三段式安全路径，单位米） |
+| `wait` | `<秒>` | 停顿 |
+| `goto` | `<row> <col>` | 完整一回合 |
+
+跑法：
+
+```bash
+python tools/run_script.py demo.script --dry-run                 # 只算不动，打每行结果和途经点
+python tools/run_script.py demo.script --dry-run --out trace.png # 顺带画俯视+侧视轨迹图
+python tools/run_script.py demo.script                           # 真跑（按 config.BACKEND）
+```
+
+`--dry-run` 把后端换成一个只记账的桩，同一套 `motion` 代码照跑，抬升/平移/下降全按原样算，
+一个字节都不发给机器。所以**语法错误、参数越界、路径撞障碍都能在连机器之前发现**，
+报错带行号：
+
+```
+第 2 行：col 越界，只能是 0..2，看到 5
+第 1 行：不认识的动词 'fly'
+第 1 行：move 需要 4 个参数，给了 3 个
+```
+
 
 - **加一种物理错误**：在 `sim/robot.py::_check_point` 或 `_tool_gripper_*` 里加判定并 `raise errors.BackendError("原因")`，
   再在 `selftest.py` 里加一条 `expect_error`。

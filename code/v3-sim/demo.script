@@ -1,0 +1,18 @@
+# 一局最简示例：右手取子，落到中心格，然后换格子再来一个
+# 每行一个动词，参数空格分开，# 后面是注释
+
+home                 # 两臂先回安全位
+open right           # 右手张爪
+pick right           # 去取子区抓一个子
+place right 1 1      # 落到正中间 (1,1) = B2
+close right          # 收爪
+
+wait 0.2             # 停一下
+
+open right
+pick right
+place right 0 0      # 落到左上角 A1
+close right
+
+# 也可以用 goto 一句话走完整个回合（取子 → 落子 → 回位）
+goto 2 2             # 落到右下角 C3
